@@ -206,32 +206,34 @@ def verify_invoice(invoice: InvoiceData) -> tuple[InvoiceData, list[ExceptionIte
             checks_failed.append("spatial_column_alignment")
 
     if len(invoice.line_items) >= 3:
-        row_ys = [
-            item.description.bbox.center_y
+        dated_rows = [
+            (item, item.description.source_page or 1, item.description.bbox.center_y)
             for item in invoice.line_items
             if item.description.bbox is not None
         ]
-        if len(row_ys) >= 3:
-            gaps = [row_ys[i + 1] - row_ys[i] for i in range(len(row_ys) - 1) if row_ys[i + 1] > row_ys[i]]
-            if gaps:
-                med_gap = statistics.median(gaps)
-                gap_ok = True
-                for i, g in enumerate(gaps):
-                    if med_gap > 0 and g > med_gap * 2.2:
-                        gap_ok = False
-                        item = invoice.line_items[i + 1]
-                        _add_flag(
-                            item.description,
-                            f"line_items[{item.row_index - 1}].description",
-                            "ROW_GAP_ANOMALY",
-                            f"Vertical gap {g:.1f} before row {item.row_index} exceeds 2.2x median ({med_gap:.1f}); possible missed row.",
-                            "warning",
-                            exceptions,
-                        )
-                if gap_ok:
-                    checks_passed.append("spatial_row_spacing")
-                else:
-                    checks_failed.append("spatial_row_spacing")
+        same_page_gaps = [
+            (dated_rows[i + 1][0], dated_rows[i + 1][2] - dated_rows[i][2])
+            for i in range(len(dated_rows) - 1)
+            if dated_rows[i][1] == dated_rows[i + 1][1] and dated_rows[i + 1][2] > dated_rows[i][2]
+        ]
+        if len(same_page_gaps) >= 2:
+            med_gap = statistics.median(g for _, g in same_page_gaps)
+            gap_ok = True
+            for item, g in same_page_gaps:
+                if med_gap > 0 and g > med_gap * 2.2:
+                    gap_ok = False
+                    _add_flag(
+                        item.description,
+                        f"line_items[{item.row_index - 1}].description",
+                        "ROW_GAP_ANOMALY",
+                        f"Vertical gap {g:.1f} before row {item.row_index} exceeds 2.2x median ({med_gap:.1f}); possible missed row.",
+                        "warning",
+                        exceptions,
+                    )
+            if gap_ok:
+                checks_passed.append("spatial_row_spacing")
+            else:
+                checks_failed.append("spatial_row_spacing")
 
     # 3. Deterministic Accounting / Arithmetic Checks
     line_math_ok = True
@@ -317,7 +319,9 @@ def verify_invoice(invoice: InvoiceData) -> tuple[InvoiceData, list[ExceptionIte
     non_empty = auto_ok + review_cnt
     auto_pass_rate = round((auto_ok / non_empty) if non_empty > 0 else 0.0, 4)
 
-    overall_status = "AUTO_VERIFIED" if (review_cnt == 0 and not checks_failed) else "NEEDS_REVIEW"
+    overall_status = (
+        "AUTO_VERIFIED" if (review_cnt == 0 and not checks_failed and not exceptions) else "NEEDS_REVIEW"
+    )
 
     summary = ExtractionSummary(
         overall_status=overall_status,

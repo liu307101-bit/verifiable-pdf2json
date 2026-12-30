@@ -4,7 +4,7 @@ import base64
 import io
 from dataclasses import dataclass
 
-import fitz  # PyMuPDF
+import pymupdf as fitz
 from PIL import Image
 
 from .schemas import BBox, PageLayout, TextBlock

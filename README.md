@@ -1,7 +1,9 @@
 # Verifiable PDF → JSON (`verifiable-pdf2json`)
 
 > **Don't sell "100% AI accuracy." Sell zero silent failures.**
-> A layout-grounded, dual-path PDF-to-JSON extraction engine that combines **native PDF / OCR bounding boxes**, **VLM semantic extraction**, and **deterministic spatial + arithmetic verification** — routing uncertain or conflicting fields to an actionable human-review queue with an interactive visual overlay.
+> A layout-grounded, dual-path PDF-to-JSON extraction engine that combines **native PDF / OCR bounding boxes**, **VLM semantic extraction**, and **deterministic spatial + arithmetic verification** — routing uncertain, conflicting, or ungrounded fields to an actionable human-review queue with an interactive visual overlay.
+
+![Interactive Review UI](docs/images/review_ui_preview.png)
 
 ---
 
@@ -10,28 +12,31 @@
 Standard LLM/VLM PDF extraction typically hits ~88–92% accuracy and fails **silently**:
 - A single misread digit (`$1,760.00` → `$1,768.00`) slips into downstream accounting.
 - Hallucinated fields look identical to real ones in the output JSON.
-- Reviewers have to manually hunt through multi-page PDFs to verify values.
+- Multi-page tables silently drop rows without any warning.
+- Reviewers have to manually hunt through PDFs to verify values.
 
 **`verifiable-pdf2json`** solves this by treating extraction as a **verifiable pipeline**:
 
 1. **Smart Page Router**: Native text PDFs go through `PyMuPDF` (zero OCR noise, zero OCR cost); scanned/image pages automatically route through `RapidOCR`.
 2. **0–1000 Layout Grounding**: Every text block is assigned a block ID (`P1_B0`, …) and normalized `[x_min, y_min, x_max, y_max]` coordinates on a `0–1000` grid.
-3. **Dual-Path Extraction (OCR/Text + VLM)**:
-   - Feeds both the page image and indexed layout blocks to any OpenAI-compatible VLM (`gpt-4o-mini`, `gpt-4o`, Gemini, Qwen-VL, etc.) so the VLM grounds every extracted field to real `block_ids`.
-   - Includes a **zero-API-key offline heuristic path** for local testing and deterministic baselines.
+3. **Dual-Path Extraction (OCR/Text + VLM) + Multi-Page Tables**:
+   - Feeds both the page image(s) and indexed layout blocks to any OpenAI-compatible VLM (`gpt-4o-mini`, `gpt-4o`, Gemini, Qwen-VL, etc.) so the VLM grounds every extracted field to real `block_ids`.
+   - Includes a **zero-API-key offline layout heuristic path** supporting multi-page line-item table continuation.
 4. **4-Layer Verification Engine**:
    - **Grounding Check**: Rejects any field that cannot trace back to a real `bbox` (`UNGROUNDED_HALLUCINATION`).
    - **Dual-Path Consistency**: Flags disagreements between VLM and OCR/text-layer (`OCR_VLM_CONFLICT`).
    - **Spatial Layout Checks**: Detects outer-margin noise (`MARGIN_NOISE_SUSPECT`), misaligned table columns (`COLUMN_MISALIGNMENT`), and vertical row-gap anomalies (`ROW_GAP_ANOMALY`).
    - **Arithmetic Reconciliation**: Enforces `qty * unit_price == line_total`, `sum(line_totals) == subtotal`, and `subtotal + tax == total`.
-5. **Interactive Visual Review (`review.html`)**: Generates a self-contained HTML reviewer with color-coded bounding boxes (Green = `AUTO_VERIFIED`, Amber = warning/conflict, Red = error/hallucination) and click-to-highlight fields.
+5. **Interactive Visual Review (`review.html`) & Batch Audit Dashboard**:
+   - Generates a self-contained HTML reviewer with color-coded bounding boxes (Green = `AUTO_VERIFIED`, Amber = warning/conflict, Red = error/hallucination) and click-to-highlight fields.
+   - Includes a `batch` CLI command that processes a folder of PDFs into `batch_summary.csv` and an interactive `batch_report.html` dashboard.
 
 ---
 
 ## Architecture
 
 ```
-PDF Input
+PDF Input (Single or Multi-Page)
    │
    ▼
 Page Router (PyMuPDF)
@@ -59,13 +64,13 @@ pip install -r requirements.txt
 pip install -e .
 ```
 
-### 1. Run the Built-in 5-Document Benchmark (Works Offline)
+### 1. Run the Built-in 8-Document Benchmark (Works Offline)
 
 ```bash
 pdf2json-verify benchmark --out out/benchmark
 ```
 
-Sample output:
+Measured benchmark results across 8 diverse scenarios:
 
 | Document | Mode | Status | Auto-Verified | Exceptions | Triggered Flags |
 |---|---|---|---|---|---|
@@ -74,10 +79,21 @@ Sample output:
 | `invoice_03_math_error.pdf` | Native Text | `NEEDS_REVIEW` | 16/17 (94%) | 1 | `LINE_MATH_MISMATCH` |
 | `invoice_04_ocr_vlm_conflict.pdf` | Native Text | `NEEDS_REVIEW` | 11/13 (85%) | 3 | `OCR_VLM_CONFLICT`, `TOTAL_MISMATCH` |
 | `invoice_05_hallucination.pdf` | Native Text | `NEEDS_REVIEW` | 15/17 (88%) | 3 | `LOW_OCR_CONFIDENCE`, `OCR_VLM_CONFLICT`, `UNGROUNDED_HALLUCINATION` |
+| `invoice_06_multipage_clean.pdf` | Native Text (2p) | `AUTO_VERIFIED` | 25/25 (100%) | 0 | None |
+| `invoice_07_row_gap_anomaly.pdf` | Native Text | `NEEDS_REVIEW` | 24/25 (96%) | 1 | `ROW_GAP_ANOMALY` |
+| `invoice_08_missing_total.pdf` | Native Text | `NEEDS_REVIEW` | 11/13 (100%) | 1 | `MISSING_CRITICAL_FIELD` |
 
-Open any `out/benchmark/*_review.html` in your browser to inspect the interactive bounding-box review UI.
+### 2. Batch Process a Folder of PDFs
 
-### 2. Extract a Single PDF
+```bash
+pdf2json-verify batch path/to/pdfs/ --out out/batch
+```
+
+Generates per-document `*.json` + `*_review.html`, `batch_summary.csv`, and an interactive `batch_report.html` audit dashboard:
+
+![Batch Audit Dashboard](docs/images/batch_dashboard.png)
+
+### 3. Extract a Single PDF (Offline or with VLM)
 
 Offline (layout heuristic + OCR):
 ```bash
@@ -106,6 +122,7 @@ pytest -v
 
 ## Roadmap
 
-- [ ] Multi-page table continuation & merged cell reconstruction
+- [x] Multi-page table continuation & cross-page reconciliation
+- [x] Batch processing CLI with CSV + HTML audit dashboard export
 - [ ] Additional document packs (Bank Statements, Purchase Orders, Customs Forms)
-- [ ] Batch processing CLI with CSV/Parquet audit summary export
+- [ ] Merged-cell table reconstruction for complex financial statements

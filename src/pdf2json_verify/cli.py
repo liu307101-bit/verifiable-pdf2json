@@ -24,6 +24,12 @@ def main() -> None:
     bench = sub.add_parser("benchmark", help="Generate synthetic samples and run benchmark suite.")
     bench.add_argument("--out", type=Path, default=Path("out/benchmark"), help="Output directory")
 
+    batch = sub.add_parser("batch", help="Process a directory of PDFs and export CSV + HTML audit report.")
+    batch.add_argument("input_dir", type=Path, help="Directory containing PDF files")
+    batch.add_argument("--out", type=Path, default=Path("out/batch"), help="Output directory")
+    batch.add_argument("--dpi", type=int, default=200, help="Render DPI (default: 200)")
+    batch.add_argument("--force-ocr", action="store_true", help="Force OCR even on native text PDFs")
+
     args = parser.parse_args()
 
     if args.command == "extract":
@@ -46,6 +52,11 @@ def main() -> None:
         from .benchmark import run_benchmark
 
         run_benchmark(args.out)
+
+    elif args.command == "batch":
+        from .batch import run_batch
+
+        run_batch(args.input_dir, args.out, dpi=args.dpi, force_ocr=args.force_ocr)
 
 
 if __name__ == "__main__":

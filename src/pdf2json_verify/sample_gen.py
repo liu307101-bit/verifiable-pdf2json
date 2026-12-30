@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import fitz
+import pymupdf as fitz
 from reportlab.lib.pagesizes import letter
 from reportlab.pdfgen import canvas
 
@@ -184,5 +184,142 @@ def generate_sample_invoices(out_dir: Path) -> list[Path]:
         total="$864.00",
     )
     paths.append(p5)
+
+    # 6. Multi-page clean invoice (line items span Page 1 -> Page 2)
+    p6 = out_dir / "invoice_06_multipage_clean.pdf"
+    c = canvas.Canvas(str(p6), pagesize=letter)
+    w, h = letter
+    c.setFont("Helvetica-Bold", 18)
+    c.drawString(50, h - 55, "Nordic Enterprise Systems")
+    c.setFont("Helvetica-Bold", 16)
+    c.drawRightString(w - 50, h - 55, "INVOICE")
+    c.setFont("Helvetica", 10)
+    c.drawString(50, h - 90, "Bill To: Orion Manufacturing")
+    c.drawRightString(w - 50, h - 85, "Invoice #: INV-2026-310")
+    c.drawRightString(w - 50, h - 100, "Invoice Date: 2026-11-20")
+    c.drawRightString(w - 50, h - 115, "Due Date: 2026-12-20")
+
+    y = h - 165
+    c.setFont("Helvetica-Bold", 10)
+    c.drawString(50, y, "Description")
+    c.drawRightString(360, y, "Qty")
+    c.drawRightString(455, y, "Unit Price")
+    c.drawRightString(w - 50, y, "Amount")
+    c.line(50, y - 6, w - 50, y - 6)
+    c.setFont("Helvetica", 10)
+    y -= 26
+    for desc, qty, price, amt in [
+        ("Kubernetes Cluster Node", "4", "$250.00", "$1,000.00"),
+        ("Managed Postgres HA", "2", "$300.00", "$600.00"),
+    ]:
+        c.drawString(50, y, desc)
+        c.drawRightString(360, y, qty)
+        c.drawRightString(455, y, price)
+        c.drawRightString(w - 50, y, amt)
+        y -= 22
+    c.showPage()
+
+    # Page 2 continuation (no repeated header)
+    c.setFont("Helvetica", 9)
+    c.drawString(50, h - 35, "Page 2 of 2")
+    c.setFont("Helvetica", 10)
+    y = h - 80
+    for desc, qty, price, amt in [
+        ("Dedicated Support SLA", "1", "$500.00", "$500.00"),
+        ("Security Compliance Audit", "2", "$400.00", "$800.00"),
+    ]:
+        c.drawString(50, y, desc)
+        c.drawRightString(360, y, qty)
+        c.drawRightString(455, y, price)
+        c.drawRightString(w - 50, y, amt)
+        y -= 22
+    y -= 15
+    c.line(350, y + 10, w - 50, y + 10)
+    c.drawString(360, y - 5, "Subtotal:")
+    c.drawRightString(w - 50, y - 5, "$2,900.00")
+    c.drawString(360, y - 22, "Tax:")
+    c.drawRightString(w - 50, y - 22, "$290.00")
+    c.setFont("Helvetica-Bold", 11)
+    c.drawString(360, y - 42, "Total:")
+    c.drawRightString(w - 50, y - 42, "$3,190.00")
+    c.save()
+    paths.append(p6)
+
+    # 7. Row-gap anomaly invoice (large vertical gap between row 2 and row 3)
+    p7 = out_dir / "invoice_07_row_gap_anomaly.pdf"
+    c = canvas.Canvas(str(p7), pagesize=letter)
+    w, h = letter
+    c.setFont("Helvetica-Bold", 18)
+    c.drawString(50, h - 55, "Delta Freight Corp")
+    c.setFont("Helvetica-Bold", 16)
+    c.drawRightString(w - 50, h - 55, "INVOICE")
+    c.setFont("Helvetica", 10)
+    c.drawString(50, h - 90, "Bill To: Summit Retail")
+    c.drawRightString(w - 50, h - 85, "Invoice #: INV-2026-404")
+    c.drawRightString(w - 50, h - 100, "Invoice Date: 2026-11-22")
+    c.drawRightString(w - 50, h - 115, "Due Date: 2026-12-06")
+    y = h - 165
+    c.setFont("Helvetica-Bold", 10)
+    c.drawString(50, y, "Description")
+    c.drawRightString(360, y, "Qty")
+    c.drawRightString(455, y, "Unit Price")
+    c.drawRightString(w - 50, y, "Amount")
+    c.line(50, y - 6, w - 50, y - 6)
+    c.setFont("Helvetica", 10)
+    row_positions = [
+        (h - 191, "Pallet Shipping Zone A", "3", "$100.00", "$300.00"),
+        (h - 213, "Pallet Shipping Zone B", "2", "$150.00", "$300.00"),
+        (h - 235, "Pallet Shipping Zone C", "1", "$100.00", "$100.00"),
+        # Deliberate 66pt gap (3x normal 22pt) simulating an unparsed/skipped row!
+        (h - 301, "Cold Chain Surcharge", "1", "$120.00", "$120.00"),
+    ]
+    for ry, desc, qty, price, amt in row_positions:
+        c.drawString(50, ry, desc)
+        c.drawRightString(360, ry, qty)
+        c.drawRightString(455, ry, price)
+        c.drawRightString(w - 50, ry, amt)
+    y = h - 342
+    c.line(350, y + 10, w - 50, y + 10)
+    c.drawString(360, y - 5, "Subtotal:")
+    c.drawRightString(w - 50, y - 5, "$820.00")
+    c.drawString(360, y - 22, "Tax:")
+    c.drawRightString(w - 50, y - 22, "$82.00")
+    c.setFont("Helvetica-Bold", 11)
+    c.drawString(360, y - 42, "Total:")
+    c.drawRightString(w - 50, y - 42, "$902.00")
+    c.save()
+    paths.append(p7)
+
+    # 8. Missing critical field (grand total omitted)
+    p8 = out_dir / "invoice_08_missing_total.pdf"
+    c = canvas.Canvas(str(p8), pagesize=letter)
+    w, h = letter
+    c.setFont("Helvetica-Bold", 18)
+    c.drawString(50, h - 55, "Beacon Consulting Group")
+    c.setFont("Helvetica-Bold", 16)
+    c.drawRightString(w - 50, h - 55, "INVOICE")
+    c.setFont("Helvetica", 10)
+    c.drawString(50, h - 90, "Bill To: Atlas Ventures")
+    c.drawRightString(w - 50, h - 85, "Invoice #: INV-2026-501")
+    c.drawRightString(w - 50, h - 100, "Invoice Date: 2026-11-25")
+    c.drawRightString(w - 50, h - 115, "Due Date: 2026-12-10")
+    y = h - 165
+    c.setFont("Helvetica-Bold", 10)
+    c.drawString(50, y, "Description")
+    c.drawRightString(360, y, "Qty")
+    c.drawRightString(455, y, "Unit Price")
+    c.drawRightString(w - 50, y, "Amount")
+    c.line(50, y - 6, w - 50, y - 6)
+    c.setFont("Helvetica", 10)
+    c.drawString(50, h - 191, "Strategy Workshop")
+    c.drawRightString(360, h - 191, "1")
+    c.drawRightString(455, h - 191, "$1,200.00")
+    c.drawRightString(w - 50, h - 191, "$1,200.00")
+    y = h - 230
+    c.line(350, y + 10, w - 50, y + 10)
+    c.drawString(360, y - 5, "Subtotal:")
+    c.drawRightString(w - 50, y - 5, "$1,200.00")
+    c.save()
+    paths.append(p8)
 
     return paths

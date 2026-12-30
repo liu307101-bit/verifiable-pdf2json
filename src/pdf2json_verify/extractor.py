@@ -96,22 +96,27 @@ def _find_value_near_label(
             if after and len(after) >= 2:
                 return after, [b]
 
-            # Otherwise search nearest block to the right on the same row, or directly below
+            # Otherwise search nearest block to the right on the same page & row, or directly below
             candidates_right = [
                 c
                 for c in blocks
                 if c.block_id != b.block_id
+                and c.page == b.page
                 and c.bbox.x_min >= b.bbox.x_max - 15
-                and abs(c.bbox.center_y - b.bbox.center_y) <= max(18, b.bbox.height * 1.2)
+                and abs(c.bbox.center_y - b.bbox.center_y) <= max(10, b.bbox.height * 0.75)
             ]
             if prefer_right and candidates_right:
-                best = min(candidates_right, key=lambda c: c.bbox.x_min - b.bbox.x_max)
+                best = min(
+                    candidates_right,
+                    key=lambda c: (abs(c.bbox.center_y - b.bbox.center_y), c.bbox.x_min - b.bbox.x_max),
+                )
                 return best.text.strip(), [best]
 
             candidates_below = [
                 c
                 for c in blocks
                 if c.block_id != b.block_id
+                and c.page == b.page
                 and c.bbox.y_min >= b.bbox.y_max - 5
                 and c.bbox.y_min - b.bbox.y_max <= 45
                 and abs(c.bbox.center_x - b.bbox.center_x) <= 120
@@ -122,8 +127,14 @@ def _find_value_near_label(
     return None, []
 
 
-def _extract_line_items_heuristic(blocks: list[TextBlock]) -> list[LineItem]:
-    """Detect table header row, infer column x-ranges, and group item rows by y-coordinate."""
+def _extract_line_items_heuristic(pages: list[PageLayout]) -> list[LineItem]:
+    """
+    Detect table header row, infer column x-centers, and extract line items
+    across one or more pages (supporting multi-page table continuation).
+    """
+    if not pages:
+        return []
+
     header_keywords = {
         "description": ["description", "item", "service", "product", "particulars"],
         "quantity": ["qty", "quantity", "hours", "hrs", "units"],
@@ -131,94 +142,105 @@ def _extract_line_items_heuristic(blocks: list[TextBlock]) -> list[LineItem]:
         "line_total": ["amount", "total", "line total", "subtotal"],
     }
 
-    # Find blocks matching header keywords
-    header_hits: dict[str, TextBlock] = {}
-    for b in blocks:
-        low = b.text.lower().strip()
-        for col, kws in header_keywords.items():
-            if any(kw == low or kw in low for kw in kws):
-                # Prefer blocks in the middle band of the page (y between 150 and 750)
-                if 120 <= b.bbox.y_min <= 750 and col not in header_hits:
-                    header_hits[col] = b
+    def _find_header(blocks: list[TextBlock]) -> tuple[dict[str, float], int] | None:
+        hits: dict[str, TextBlock] = {}
+        for b in blocks:
+            low = b.text.lower().strip()
+            for col, kws in header_keywords.items():
+                if any(kw == low or kw in low for kw in kws):
+                    if 60 <= b.bbox.y_min <= 750 and col not in hits:
+                        hits[col] = b
+        if "description" not in hits or ("line_total" not in hits and "unit_price" not in hits):
+            return None
+        hy = sum(b.bbox.center_y for b in hits.values()) / len(hits)
+        hits = {k: v for k, v in hits.items() if abs(v.bbox.center_y - hy) <= 35}
+        if len(hits) < 2:
+            return None
+        centers = {k: v.bbox.center_x for k, v in hits.items()}
+        bottom = max(v.bbox.y_max for v in hits.values())
+        return centers, bottom
 
-    if "description" not in header_hits or (
-        "line_total" not in header_hits and "unit_price" not in header_hits
-    ):
-        return []
-
-    header_y = sum(b.bbox.center_y for b in header_hits.values()) / len(header_hits)
-    # Filter header hits to those actually on the same header row
-    header_hits = {
-        k: v for k, v in header_hits.items() if abs(v.bbox.center_y - header_y) <= 35
-    }
-    if len(header_hits) < 2:
-        return []
-
-    col_centers = {k: v.bbox.center_x for k, v in header_hits.items()}
-    header_bottom = max(v.bbox.y_max for v in header_hits.values())
-
-    # Stop before Subtotal / Tax / Total footer
-    stop_y = 950
-    for b in blocks:
-        if b.bbox.y_min > header_bottom + 10 and re.search(
-            r"\b(subtotal|sub-total|tax|vat|total due|amount due|grand total)\b",
-            b.text,
-            re.IGNORECASE,
-        ):
-            stop_y = min(stop_y, b.bbox.y_min - 5)
-
-    body_blocks = [
-        b
-        for b in blocks
-        if header_bottom + 4 <= b.bbox.y_min <= stop_y
-        and b.bbox.x_min >= 20
-        and b.bbox.x_max <= 980
-    ]
-    if not body_blocks:
-        return []
-
-    # Group body blocks into visual rows by y-center proximity
-    body_blocks.sort(key=lambda b: (b.bbox.center_y, b.bbox.x_min))
-    rows: list[list[TextBlock]] = []
-    for b in body_blocks:
-        if not rows:
-            rows.append([b])
-            continue
-        row_y = sum(x.bbox.center_y for x in rows[-1]) / len(rows[-1])
-        if abs(b.bbox.center_y - row_y) <= 22:
-            rows[-1].append(b)
-        else:
-            rows.append([b])
-
+    col_centers: dict[str, float] | None = None
     items: list[LineItem] = []
-    for r_idx, row in enumerate(rows):
-        row_cols: dict[str, list[TextBlock]] = {
-            "description": [],
-            "quantity": [],
-            "unit_price": [],
-            "line_total": [],
-        }
-        for b in row:
-            nearest_col = min(col_centers.keys(), key=lambda c: abs(b.bbox.center_x - col_centers[c]))
-            row_cols[nearest_col].append(b)
 
-        if not row_cols["description"] and not row_cols["line_total"]:
+    for page_idx, page in enumerate(pages):
+        blocks = page.blocks
+        header_info = _find_header(blocks)
+
+        if header_info is not None:
+            col_centers, header_bottom = header_info
+            start_y = header_bottom + 4
+        elif col_centers is not None and page_idx > 0:
+            # Continuation page without repeated header
+            start_y = 60
+        else:
             continue
 
-        desc_text = " ".join(b.text for b in row_cols["description"]).strip() or None
-        qty_text = " ".join(b.text for b in row_cols["quantity"]).strip() or None
-        price_text = " ".join(b.text for b in row_cols["unit_price"]).strip() or None
-        total_text = " ".join(b.text for b in row_cols["line_total"]).strip() or None
+        # Stop before Subtotal / Tax / Total footer
+        stop_y = 940
+        for b in blocks:
+            if b.bbox.y_min > start_y and re.search(
+                r"\b(subtotal|sub-total|tax|vat|total due|amount due|grand total)\b",
+                b.text,
+                re.IGNORECASE,
+            ):
+                stop_y = min(stop_y, b.bbox.y_min - 5)
 
-        items.append(
-            LineItem(
-                row_index=len(items) + 1,
-                description=_make_field_from_blocks(desc_text, row_cols["description"]),
-                quantity=_make_field_from_blocks(parse_number(qty_text), row_cols["quantity"]),
-                unit_price=_make_field_from_blocks(parse_number(price_text), row_cols["unit_price"]),
-                line_total=_make_field_from_blocks(parse_number(total_text), row_cols["line_total"]),
+        body_blocks = [
+            b
+            for b in blocks
+            if start_y <= b.bbox.y_min <= stop_y
+            and b.bbox.x_min >= 20
+            and b.bbox.x_max <= 980
+            and not re.match(r"^page\s+\d+", b.text.strip(), re.IGNORECASE)
+        ]
+        if not body_blocks:
+            continue
+
+        body_blocks.sort(key=lambda b: (b.bbox.center_y, b.bbox.x_min))
+        rows: list[list[TextBlock]] = []
+        for b in body_blocks:
+            if not rows:
+                rows.append([b])
+                continue
+            row_y = sum(x.bbox.center_y for x in rows[-1]) / len(rows[-1])
+            if abs(b.bbox.center_y - row_y) <= 22:
+                rows[-1].append(b)
+            else:
+                rows.append([b])
+
+        for row in rows:
+            row_cols: dict[str, list[TextBlock]] = {
+                "description": [],
+                "quantity": [],
+                "unit_price": [],
+                "line_total": [],
+            }
+            for b in row:
+                nearest_col = min(col_centers.keys(), key=lambda c: abs(b.bbox.center_x - col_centers[c]))
+                row_cols[nearest_col].append(b)
+
+            if not row_cols["description"] and not row_cols["line_total"]:
+                continue
+
+            desc_text = " ".join(b.text for b in row_cols["description"]).strip() or None
+            qty_text = " ".join(b.text for b in row_cols["quantity"]).strip() or None
+            price_text = " ".join(b.text for b in row_cols["unit_price"]).strip() or None
+            total_text = " ".join(b.text for b in row_cols["line_total"]).strip() or None
+
+            # Skip non-item continuation notes (e.g., if all numeric columns are empty)
+            if parse_number(total_text) is None and parse_number(price_text) is None:
+                continue
+
+            items.append(
+                LineItem(
+                    row_index=len(items) + 1,
+                    description=_make_field_from_blocks(desc_text, row_cols["description"]),
+                    quantity=_make_field_from_blocks(parse_number(qty_text), row_cols["quantity"]),
+                    unit_price=_make_field_from_blocks(parse_number(price_text), row_cols["unit_price"]),
+                    line_total=_make_field_from_blocks(parse_number(total_text), row_cols["line_total"]),
+                )
             )
-        )
     return items
 
 
@@ -272,7 +294,7 @@ def extract_heuristic(pages: list[PageLayout]) -> InvoiceData:
             currency_blk = [b]
             break
 
-    line_items = _extract_line_items_heuristic(first_page_blocks)
+    line_items = _extract_line_items_heuristic(pages)
 
     return InvoiceData(
         invoice_number=_make_field_from_blocks(inv_num, inv_num_blk),
