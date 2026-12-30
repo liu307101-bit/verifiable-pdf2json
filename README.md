@@ -17,14 +17,20 @@ Standard LLM/VLM PDF extraction typically hits ~88–92% accuracy and fails **si
 
 **`verifiable-pdf2json`** solves this by treating extraction as a **verifiable pipeline**:
 
-1. **Smart Page Router**: Native text PDFs go through `PyMuPDF` (zero OCR noise, zero OCR cost); scanned/image pages automatically route through `RapidOCR`.
-2. **0–1000 Layout Grounding**: Every text block is assigned a block ID (`P1_B0`, …) and normalized `[x_min, y_min, x_max, y_max]` coordinates on a `0–1000` grid.
+1. **Smart Page Router + CMap Integrity Guard**:
+   - Native text PDFs go through `PyMuPDF` (zero OCR noise, zero OCR cost); scanned/image pages automatically route through `RapidOCR`.
+   - **Corrupted CMap Auto-Fallback**: Inspects extracted characters for broken `ToUnicode` mappings (`U+FFFD`, PUA glyphs, placeholder/zero-alnum text layers) and automatically falls back to OCR (`CMAP_CORRUPTED_FALLBACK_OCR`).
+2. **Vector-Graphics Table Grid + Font Metadata (`0–1000` Grounding)**:
+   - Reconstructs physical table cells directly from PDF vector lines & rectangles (`page.get_drawings()`), handling multi-line descriptions inside a single cell without row-splitting errors.
+   - Reads span-level `font_size` and `is_bold` flags to weight headers and vendor titles.
+   - Assigns every text block a `block_id` (`P1_B0`, …) and normalized `[x_min, y_min, x_max, y_max]` coordinates on a `0–1000` grid.
 3. **Dual-Path Extraction (OCR/Text + VLM) + Multi-Page Tables**:
    - Feeds both the page image(s) and indexed layout blocks to any OpenAI-compatible VLM (`gpt-4o-mini`, `gpt-4o`, Gemini, Qwen-VL, etc.) so the VLM grounds every extracted field to real `block_ids`.
-   - Includes a **zero-API-key offline layout heuristic path** supporting multi-page line-item table continuation.
-4. **4-Layer Verification Engine**:
+   - Includes a **zero-API-key offline layout/vector-grid extractor** supporting multi-page line-item continuation.
+4. **4-Layer Verification Engine + 300-DPI ROI Micro-Crop Arbiter**:
    - **Grounding Check**: Rejects any field that cannot trace back to a real `bbox` (`UNGROUNDED_HALLUCINATION`).
    - **Dual-Path Consistency**: Flags disagreements between VLM and OCR/text-layer (`OCR_VLM_CONFLICT`).
+   - **ROI Micro-Crop Arbiter**: On conflicted or low-confidence fields, crops *only* that `bbox`, upscales it, and runs second-pass micro-OCR to arbitrate conflicts (`ROI_ARBITRATED`) without re-running the whole page.
    - **Spatial Layout Checks**: Detects outer-margin noise (`MARGIN_NOISE_SUSPECT`), misaligned table columns (`COLUMN_MISALIGNMENT`), and vertical row-gap anomalies (`ROW_GAP_ANOMALY`).
    - **Arithmetic Reconciliation**: Enforces `qty * unit_price == line_total`, `sum(line_totals) == subtotal`, and `subtotal + tax == total`.
 5. **Interactive Visual Review (`review.html`) & Batch Audit Dashboard**:
@@ -39,16 +45,19 @@ Standard LLM/VLM PDF extraction typically hits ~88–92% accuracy and fails **si
 PDF Input (Single or Multi-Page)
    │
    ▼
-Page Router (PyMuPDF)
-   ├── Native Text Layer ──► Cell-Grouped TextBlocks (0–1000 BBox)
-   └── Scanned / Image   ──► RapidOCR TextBlocks (0–1000 BBox)
+Page Router + CMap Integrity Guard (PyMuPDF)
+   ├── Valid Native Text ──► Span Styles + Vector Grid (get_drawings) + TextBlocks
+   └── Scanned / Bad CMap ─► RapidOCR TextBlocks (0–1000 BBox)
                                       │
                                       ▼
-                    Dual-Path Extractor (VLM + Layout Heuristic)
+                    Dual-Path Extractor (VLM + Vector-Grid/Layout Heuristic)
                                       │
                                       ▼
                           4-Layer Verification Engine
                 (Grounding · OCR/VLM Conflict · Spatial · Math)
+                                      │
+                                      ▼ (on conflict / low confidence)
+                     300-DPI ROI Micro-Crop Second-Pass Arbiter
                                       │
                     ┌─────────────────┴─────────────────┐
                     ▼                                   ▼
@@ -64,24 +73,26 @@ pip install -r requirements.txt
 pip install -e .
 ```
 
-### 1. Run the Built-in 8-Document Benchmark (Works Offline)
+### 1. Run the Built-in 10-Document Benchmark (Works Offline)
 
 ```bash
 pdf2json-verify benchmark --out out/benchmark
 ```
 
-Measured benchmark results across 8 diverse scenarios:
+Measured benchmark results across 10 diverse scenarios:
 
 | Document | Mode | Status | Auto-Verified | Exceptions | Triggered Flags |
 |---|---|---|---|---|---|
 | `invoice_01_native_clean.pdf` | Native Text | `AUTO_VERIFIED` | 21/21 (100%) | 0 | None |
 | `invoice_02_scanned_clean.pdf` | OCR (Scanned) | `AUTO_VERIFIED` | 16/17 (100%) | 0 | None |
 | `invoice_03_math_error.pdf` | Native Text | `NEEDS_REVIEW` | 16/17 (94%) | 1 | `LINE_MATH_MISMATCH` |
-| `invoice_04_ocr_vlm_conflict.pdf` | Native Text | `NEEDS_REVIEW` | 11/13 (85%) | 3 | `OCR_VLM_CONFLICT`, `TOTAL_MISMATCH` |
+| `invoice_04_ocr_vlm_conflict.pdf` | Native Text | `NEEDS_REVIEW` | 11/13 (85%) | 2 | `OCR_VLM_CONFLICT` *(resolved `TOTAL_MISMATCH` via ROI)* |
 | `invoice_05_hallucination.pdf` | Native Text | `NEEDS_REVIEW` | 15/17 (88%) | 3 | `LOW_OCR_CONFIDENCE`, `OCR_VLM_CONFLICT`, `UNGROUNDED_HALLUCINATION` |
 | `invoice_06_multipage_clean.pdf` | Native Text (2p) | `AUTO_VERIFIED` | 25/25 (100%) | 0 | None |
 | `invoice_07_row_gap_anomaly.pdf` | Native Text | `NEEDS_REVIEW` | 24/25 (96%) | 1 | `ROW_GAP_ANOMALY` |
 | `invoice_08_missing_total.pdf` | Native Text | `NEEDS_REVIEW` | 11/13 (100%) | 1 | `MISSING_CRITICAL_FIELD` |
+| `invoice_09_bordered_multiline.pdf` | Native Text (Vector Grid) | `AUTO_VERIFIED` | 17/17 (100%) | 0 | None |
+| `invoice_10_corrupted_cmap.pdf` | OCR (CMap Fallback) | `AUTO_VERIFIED` | 16/17 (100%) | 0 | None |
 
 ### 2. Batch Process a Folder of PDFs
 

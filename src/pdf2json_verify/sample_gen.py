@@ -322,4 +322,92 @@ def generate_sample_invoices(out_dir: Path) -> list[Path]:
     c.save()
     paths.append(p8)
 
+    # 9. Bordered vector-grid invoice with multi-line description inside a single cell
+    p9 = out_dir / "invoice_09_bordered_multiline.pdf"
+    c = canvas.Canvas(str(p9), pagesize=letter)
+    w, h = letter
+    c.setFont("Helvetica-Bold", 18)
+    c.drawString(50, h - 55, "Kestrel Robotics Inc.")
+    c.setFont("Helvetica-Bold", 16)
+    c.drawRightString(w - 50, h - 55, "INVOICE")
+    c.setFont("Helvetica", 10)
+    c.drawString(50, h - 90, "Bill To: Titan Aerospace")
+    c.drawRightString(w - 50, h - 85, "Invoice #: INV-2026-612")
+    c.drawRightString(w - 50, h - 100, "Invoice Date: 2026-11-28")
+    c.drawRightString(w - 50, h - 115, "Due Date: 2026-12-12")
+
+    # Draw full vector table grid: x=[50, 320, 385, 475, w-50], y=[h-155, h-180, h-222, h-252]
+    xs = [50, 320, 385, 475, w - 50]
+    ys = [h - 155, h - 180, h - 222, h - 252]
+    c.grid(xs, ys)
+
+    c.setFont("Helvetica-Bold", 10)
+    c.drawString(56, h - 171, "Description")
+    c.drawString(332, h - 171, "Qty")
+    c.drawString(395, h - 171, "Unit Price")
+    c.drawString(485, h - 171, "Amount")
+
+    c.setFont("Helvetica", 10)
+    # Row 1: two-line description inside a single cell!
+    c.drawString(56, h - 196, "LiDAR Sensor Array v2")
+    c.drawString(56, h - 210, "(Calibrated + Firmware)")
+    c.drawRightString(375, h - 200, "2")
+    c.drawRightString(465, h - 200, "$750.00")
+    c.drawRightString(w - 56, h - 200, "$1,500.00")
+
+    # Row 2
+    c.drawString(56, h - 240, "Field Integration Support")
+    c.drawRightString(375, h - 240, "1")
+    c.drawRightString(465, h - 240, "$300.00")
+    c.drawRightString(w - 56, h - 240, "$300.00")
+
+    y = h - 290
+    c.drawString(360, y - 5, "Subtotal:")
+    c.drawRightString(w - 50, y - 5, "$1,800.00")
+    c.drawString(360, y - 22, "Tax:")
+    c.drawRightString(w - 50, y - 22, "$180.00")
+    c.setFont("Helvetica-Bold", 11)
+    c.drawString(360, y - 42, "Total:")
+    c.drawRightString(w - 50, y - 42, "$1,980.00")
+    c.save()
+    paths.append(p9)
+
+    # 10. Corrupted ToUnicode CMap PDF (clean visual image + garbled invisible text layer)
+    p10_tmp = out_dir / "_tmp_cmap.pdf"
+    p10 = out_dir / "invoice_10_corrupted_cmap.pdf"
+    _draw_invoice_pdf(
+        p10_tmp,
+        vendor="Helios Semiconductor",
+        inv_num="INV-2026-777",
+        inv_date="2026-11-30",
+        due_date="2026-12-30",
+        customer="Quantum Devices",
+        items=[
+            ("Wafer Inspection Lot", "3", "$400.00", "$1,200.00"),
+            ("Cleanroom Packaging", "1", "$150.00", "$150.00"),
+        ],
+        subtotal="$1,350.00",
+        tax="$135.00",
+        total="$1,485.00",
+    )
+    src_doc = fitz.open(str(p10_tmp))
+    out_doc = fitz.open()
+    mat = fitz.Matrix(180 / 72.0, 180 / 72.0)
+    for page in src_doc:
+        pix = page.get_pixmap(matrix=mat, alpha=False)
+        new_page = out_doc.new_page(width=page.rect.width, height=page.rect.height)
+        new_page.insert_image(page.rect, pixmap=pix)
+        # Inject garbled hidden text layer (render_mode=3 = invisible)
+        new_page.insert_text(
+            (50, 50),
+            "\ufffd\ufffd\ufffd\ufffd\ufffd\ufffd \ufffd\ufffd\ufffd\ufffd \ufffd\ufffd\ufffd\ufffd \ufffd\ufffd\ufffd\ufffd \ufffd\ufffd\ufffd\ufffd",
+            fontsize=10,
+            render_mode=3,
+        )
+    out_doc.save(str(p10))
+    out_doc.close()
+    src_doc.close()
+    p10_tmp.unlink(missing_ok=True)
+    paths.append(p10)
+
     return paths

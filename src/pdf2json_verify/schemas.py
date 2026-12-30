@@ -58,17 +58,32 @@ class TextBlock(BaseModel):
     bbox: BBox
     ocr_confidence: float = Field(1.0, ge=0.0, le=1.0)
     source: Literal["native_pdf", "ocr"] = "native_pdf"
+    font_size: float | None = None
+    is_bold: bool = False
+
+
+class GridCell(BaseModel):
+    """A physical table cell reconstructed from PDF vector lines/rectangles."""
+
+    row: int
+    col: int
+    bbox: BBox
+    text: str = ""
+    block_ids: list[str] = Field(default_factory=list)
 
 
 class PageLayout(BaseModel):
-    """Parsed layout metadata and text blocks for a single PDF page."""
+    """Parsed layout metadata, vector grid cells, and text blocks for a single PDF page."""
 
     page: int = Field(..., ge=1)
     width_px: int
     height_px: int
     dpi: int = 200
     is_scanned: bool = False
+    cmap_garbled_ratio: float = 0.0
+    fallback_reason: str | None = None
     blocks: list[TextBlock] = Field(default_factory=list)
+    grid_cells: list[GridCell] = Field(default_factory=list)
 
 
 class ExtractedField(BaseModel):

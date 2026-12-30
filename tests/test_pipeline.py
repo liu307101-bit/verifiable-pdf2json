@@ -57,6 +57,37 @@ def test_batch_export(tmp_path: Path):
             p.unlink()
 
     rows = run_batch(samples_dir, out_dir)
-    assert len(rows) == 7
+    assert len(rows) == 9
     assert (out_dir / "batch_summary.csv").exists()
     assert (out_dir / "batch_report.html").exists()
+
+
+def test_vector_grid_cmap_guard_and_roi_arbiter(tmp_path: Path):
+    from pdf2json_verify.benchmark import _build_simulated_vlm_conflict_payload
+
+    pdfs = generate_sample_invoices(tmp_path)
+    bordered_pdf = next(p for p in pdfs if "bordered_multiline" in p.name)
+    cmap_pdf = next(p for p in pdfs if "corrupted_cmap" in p.name)
+    conflict_pdf = next(p for p in pdfs if "ocr_vlm_conflict" in p.name)
+
+    # 1. Bordered vector-grid with multi-line description inside a single cell
+    res_grid, _ = extract_pdf(bordered_pdf)
+    assert res_grid.summary.overall_status == "AUTO_VERIFIED"
+    assert len(res_grid.pages[0].grid_cells) >= 12
+    assert len(res_grid.invoice.line_items) == 2
+    assert "Calibrated + Firmware" in str(res_grid.invoice.line_items[0].description.value)
+    assert res_grid.invoice.total.value == 1980.0
+
+    # 2. Corrupted ToUnicode CMap auto-falls back to RapidOCR
+    res_cmap, _ = extract_pdf(cmap_pdf)
+    assert res_cmap.pages[0].fallback_reason == "CMAP_CORRUPTED_FALLBACK_OCR"
+    assert res_cmap.pages[0].is_scanned is True
+    assert res_cmap.invoice.total.value == 1485.0
+
+    # 3. ROI micro-crop arbiter resolves numeric OCR/VLM conflict when math reconciles
+    override = _build_simulated_vlm_conflict_payload(conflict_pdf)
+    res_roi, _ = extract_pdf(conflict_pdf, vlm_override_payload=override, enable_roi_arbiter=True)
+    assert res_roi.invoice.total.value == 1760.0
+    assert "ROI_ARBITRATED" in res_roi.invoice.total.flags
+    assert any("[ROI Micro-Crop:" in e.message for e in res_roi.exceptions)
+

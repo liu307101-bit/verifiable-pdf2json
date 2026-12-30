@@ -244,6 +244,90 @@ def _extract_line_items_heuristic(pages: list[PageLayout]) -> list[LineItem]:
     return items
 
 
+def _extract_line_items_from_grid(pages: list[PageLayout]) -> list[LineItem]:
+    """
+    Extract line items from physical vector-grid cells (reconstructed from PDF drawings).
+    Handles multi-line descriptions inside a single cell without row-splitting errors.
+    """
+    block_idx = _build_block_index(pages)
+    header_keywords = {
+        "description": ["description", "item", "service", "product", "particulars"],
+        "quantity": ["qty", "quantity", "hours", "hrs", "units"],
+        "unit_price": ["unit price", "rate", "price", "unit cost"],
+        "line_total": ["amount", "total", "line total", "subtotal"],
+    }
+
+    items: list[LineItem] = []
+    for page in pages:
+        if not page.grid_cells:
+            continue
+        rows_map: dict[int, dict[int, object]] = {}
+        for cell in page.grid_cells:
+            rows_map.setdefault(cell.row, {})[cell.col] = cell
+
+        col_map: dict[str, int] = {}
+        header_row: int | None = None
+        for r_idx in sorted(rows_map.keys()):
+            row_cells = rows_map[r_idx]
+            hits: dict[str, int] = {}
+            for c_idx, cell in row_cells.items():
+                low = cell.text.lower().strip()
+                for field_name, kws in header_keywords.items():
+                    if any(kw == low or kw in low for kw in kws) and field_name not in hits:
+                        hits[field_name] = c_idx
+            if "description" in hits and ("line_total" in hits or "unit_price" in hits):
+                col_map = hits
+                header_row = r_idx
+                break
+
+        if header_row is None:
+            continue
+
+        for r_idx in sorted(rows_map.keys()):
+            if r_idx <= header_row:
+                continue
+            row_cells = rows_map[r_idx]
+
+            def _cell_field(col_name: str, numeric: bool = False) -> ExtractedField:
+                c_idx = col_map.get(col_name)
+                if c_idx is None or c_idx not in row_cells:
+                    return ExtractedField()
+                cell = row_cells[c_idx]
+                blks = [block_idx[bid] for bid in cell.block_ids if bid in block_idx]
+                val = parse_number(cell.text) if numeric else (cell.text.strip() or None)
+                if not blks:
+                    return ExtractedField(
+                        value=val,
+                        ocr_value=cell.text.strip() or None,
+                        bbox=cell.bbox,
+                        source_page=page.page,
+                        confidence=1.0 if not page.is_scanned else 0.9,
+                        status=FieldStatus.UNIDENTIFIED if val is None else FieldStatus.NEEDS_REVIEW,
+                    )
+                return _make_field_from_blocks(val, blks)
+
+            desc_f = _cell_field("description")
+            qty_f = _cell_field("quantity", numeric=True)
+            price_f = _cell_field("unit_price", numeric=True)
+            tot_f = _cell_field("line_total", numeric=True)
+
+            if desc_f.value is None and tot_f.value is None:
+                continue
+            if tot_f.value is None and price_f.value is None:
+                continue
+
+            items.append(
+                LineItem(
+                    row_index=len(items) + 1,
+                    description=desc_f,
+                    quantity=qty_f,
+                    unit_price=price_f,
+                    line_total=tot_f,
+                )
+            )
+    return items
+
+
 def extract_heuristic(pages: list[PageLayout]) -> InvoiceData:
     """Layout-aware OCR/native-text heuristic extractor (works 100% offline)."""
     all_blocks = [b for p in pages for b in p.blocks]
@@ -262,17 +346,28 @@ def extract_heuristic(pages: list[PageLayout]) -> InvoiceData:
         first_page_blocks, [r"bill\s*to", r"customer", r"client"], prefer_right=False
     )
 
-    # Vendor name: typically the top-most prominent block on page 1 (not "INVOICE")
+    # Vendor name: prefer largest/boldest prominent block near the top of page 1 (not "INVOICE")
     vendor_blk: list[TextBlock] = []
     vendor_val: str | None = None
-    for b in sorted(first_page_blocks, key=lambda x: (x.bbox.y_min, x.bbox.x_min)):
-        txt = b.text.strip()
-        if txt.lower() in {"invoice", "tax invoice", "receipt"}:
-            continue
-        if b.bbox.y_min < 220 and len(txt) >= 3:
-            vendor_val = txt
-            vendor_blk = [b]
-            break
+    top_candidates = [
+        b
+        for b in first_page_blocks
+        if b.bbox.y_min < 220
+        and len(b.text.strip()) >= 3
+        and b.text.strip().lower() not in {"invoice", "tax invoice", "receipt"}
+    ]
+    if top_candidates:
+        best_vendor = max(
+            top_candidates,
+            key=lambda x: (
+                x.font_size or 10.0,
+                1 if x.is_bold else 0,
+                -x.bbox.y_min,
+                -x.bbox.x_min,
+            ),
+        )
+        vendor_val = best_vendor.text.strip()
+        vendor_blk = [best_vendor]
 
     # Totals (search bottom half or all blocks)
     subtotal_raw, subtotal_blk = _find_value_near_label(
@@ -294,7 +389,8 @@ def extract_heuristic(pages: list[PageLayout]) -> InvoiceData:
             currency_blk = [b]
             break
 
-    line_items = _extract_line_items_heuristic(pages)
+    # Prefer vector-grid extraction when bordered cells are available, else fallback to heuristic
+    line_items = _extract_line_items_from_grid(pages) or _extract_line_items_heuristic(pages)
 
     return InvoiceData(
         invoice_number=_make_field_from_blocks(inv_num, inv_num_blk),

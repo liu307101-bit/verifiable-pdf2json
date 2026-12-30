@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import pymupdf as fitz
 from PIL import Image
 
-from .schemas import BBox, PageLayout, TextBlock
+from .schemas import BBox, GridCell, PageLayout, TextBlock
 
 _OCR_ENGINE = None
 
@@ -40,21 +40,155 @@ def _normalize_box(x0: float, y0: float, x1: float, y1: float, width: float, hei
     )
 
 
+def _compute_garbled_ratio(texts: list[str]) -> float:
+    """Detect broken ToUnicode CMap / garbled glyphs (U+FFFD, control chars, PUA, or placeholder glyphs)."""
+    joined = "".join(texts)
+    non_ws = [ch for ch in joined if not ch.isspace()]
+    if not non_ws:
+        return 0.0
+    if not any(ch.isalnum() for ch in non_ws):
+        return 1.0
+    bad = 0
+    for ch in non_ws:
+        cp = ord(ch)
+        if ch in {"\ufffd", "·"} or (cp < 32) or (0xE000 <= cp <= 0xF8FF):
+            bad += 1
+    return round(bad / len(non_ws), 4)
+
+
+def _extract_span_styles(page: fitz.Page) -> list[tuple[fitz.Rect, float, bool]]:
+    """Read font size and bold flags directly from PyMuPDF's internal span dictionary."""
+    styles: list[tuple[fitz.Rect, float, bool]] = []
+    try:
+        raw = page.get_text("dict")
+    except Exception:
+        return styles
+    for blk in raw.get("blocks", []):
+        if blk.get("type") != 0:
+            continue
+        for line in blk.get("lines", []):
+            for span in line.get("spans", []):
+                bbox = span.get("bbox")
+                if not bbox:
+                    continue
+                size = float(span.get("size", 10.0))
+                flags = int(span.get("flags", 0))
+                font_name = str(span.get("font", "")).lower()
+                is_bold = bool(flags & 16) or ("bold" in font_name) or ("black" in font_name)
+                styles.append((fitz.Rect(bbox), size, is_bold))
+    return styles
+
+
+def _match_style(
+    x0: float, y0: float, x1: float, y1: float, styles: list[tuple[fitz.Rect, float, bool]]
+) -> tuple[float | None, bool]:
+    if not styles:
+        return None, False
+    cx = (x0 + x1) / 2.0
+    cy = (y0 + y1) / 2.0
+    for rect, size, is_bold in styles:
+        if rect.x0 - 2 <= cx <= rect.x1 + 2 and rect.y0 - 2 <= cy <= rect.y1 + 2:
+            return round(size, 1), is_bold
+    return None, False
+
+
+def _cluster_coords(vals: list[float], tol: float = 4.0) -> list[float]:
+    if not vals:
+        return []
+    s = sorted(vals)
+    clusters: list[list[float]] = [[s[0]]]
+    for v in s[1:]:
+        if v - clusters[-1][-1] <= tol:
+            clusters[-1].append(v)
+        else:
+            clusters.append([v])
+    return [sum(c) / len(c) for c in clusters]
+
+
+def _extract_vector_grid_cells(
+    page: fitz.Page,
+    blocks: list[TextBlock],
+) -> list[GridCell]:
+    """
+    Reconstruct physical table cells directly from PDF vector lines & rectangles
+    (page.get_drawings()), then snap TextBlocks into their enclosing cells.
+    """
+    drawings = page.get_drawings()
+    if not drawings:
+        return []
+
+    pw, ph = page.rect.width, page.rect.height
+    if pw <= 0 or ph <= 0:
+        return []
+
+    h_ys: list[float] = []
+    v_xs: list[float] = []
+
+    for d in drawings:
+        for item in d.get("items", []):
+            kind = item[0]
+            if kind == "l":
+                p1, p2 = item[1], item[2]
+                if abs(p1.y - p2.y) <= 1.5 and abs(p1.x - p2.x) >= 25:
+                    h_ys.append((p1.y + p2.y) / 2.0)
+                elif abs(p1.x - p2.x) <= 1.5 and abs(p1.y - p2.y) >= 15:
+                    v_xs.append((p1.x + p2.x) / 2.0)
+            elif kind == "re":
+                r = item[1]
+                if r.width >= 20 and r.height >= 12:
+                    h_ys.extend([r.y0, r.y1])
+                    v_xs.extend([r.x0, r.x1])
+
+    rows_y = _cluster_coords(h_ys, tol=4.0)
+    cols_x = _cluster_coords(v_xs, tol=4.0)
+
+    # Need at least 2 rows (3 horizontal lines) and 2 columns (3 vertical lines) for a grid
+    if len(rows_y) < 3 or len(cols_x) < 3:
+        return []
+
+    cells: list[GridCell] = []
+    for r_idx in range(len(rows_y) - 1):
+        y0, y1 = rows_y[r_idx], rows_y[r_idx + 1]
+        if y1 - y0 < 10:
+            continue
+        for c_idx in range(len(cols_x) - 1):
+            x0, x1 = cols_x[c_idx], cols_x[c_idx + 1]
+            if x1 - x0 < 15:
+                continue
+            cell_bbox = _normalize_box(x0, y0, x1, y1, pw, ph)
+            inside = [
+                b
+                for b in blocks
+                if cell_bbox.x_min - 2 <= b.bbox.center_x <= cell_bbox.x_max + 2
+                and cell_bbox.y_min - 2 <= b.bbox.center_y <= cell_bbox.y_max + 2
+            ]
+            inside.sort(key=lambda b: (b.bbox.y_min, b.bbox.x_min))
+            cell_text = " ".join(b.text for b in inside).strip()
+            cells.append(
+                GridCell(
+                    row=r_idx,
+                    col=c_idx,
+                    bbox=cell_bbox,
+                    text=cell_text,
+                    block_ids=[b.block_id for b in inside],
+                )
+            )
+    return cells
+
+
 def _group_native_words_into_cells(
     words: list[tuple],
     page_num: int,
     page_width: float,
     page_height: float,
+    styles: list[tuple[fitz.Rect, float, bool]],
 ) -> list[TextBlock]:
     """
-    Group PyMuPDF words into cell/phrase-level blocks.
-    Words on the same (block_no, line_no) are merged unless there is a wide horizontal gap
-    (e.g. between table columns), keeping each table cell as its own grounded TextBlock.
+    Group PyMuPDF words into cell/phrase-level blocks with font size and bold metadata.
     """
     if not words:
         return []
 
-    # PyMuPDF word tuple: (x0, y0, x1, y1, word, block_no, line_no, word_no)
     sorted_words = sorted(words, key=lambda w: (w[5], w[6], w[0]))
 
     groups: list[list[tuple]] = []
@@ -89,6 +223,7 @@ def _group_native_words_into_cells(
         y0 = min(item[1] for item in grp)
         x1 = max(item[2] for item in grp)
         y1 = max(item[3] for item in grp)
+        font_size, is_bold = _match_style(x0, y0, x1, y1, styles)
         blocks.append(
             TextBlock(
                 block_id=f"P{page_num}_B{idx}",
@@ -97,6 +232,8 @@ def _group_native_words_into_cells(
                 bbox=_normalize_box(x0, y0, x1, y1, page_width, page_height),
                 ocr_confidence=1.0,
                 source="native_pdf",
+                font_size=font_size,
+                is_bold=is_bold,
             )
         )
     return blocks
@@ -110,8 +247,8 @@ class ParsedDocument:
 
 def parse_pdf(pdf_path: str, dpi: int = 200, force_ocr: bool = False) -> ParsedDocument:
     """
-    Parse a PDF into normalized 0..1000 layout blocks + rendered page images.
-    Automatically routes each page between native text extraction and OCR.
+    Parse a PDF into normalized 0..1000 layout blocks, vector grid cells, and rendered page images.
+    Includes CMap integrity guard: auto-falls back to OCR if native text is garbled.
     """
     doc = fitz.open(pdf_path)
     pages: list[PageLayout] = []
@@ -131,14 +268,22 @@ def parse_pdf(pdf_path: str, dpi: int = 200, force_ocr: bool = False) -> ParsedD
         page_images_b64[page_num] = base64.b64encode(buf.getvalue()).decode("ascii")
 
         words = [] if force_ocr else page.get_text("words")
-        # Treat as native text page if there are at least 5 words in the text layer
-        if len(words) >= 5:
+        garbled_ratio = _compute_garbled_ratio([w[4] for w in words]) if words else 0.0
+        fallback_reason: str | None = None
+
+        use_native = len(words) >= 5 and garbled_ratio <= 0.05
+        if len(words) >= 5 and garbled_ratio > 0.05:
+            fallback_reason = "CMAP_CORRUPTED_FALLBACK_OCR"
+
+        if use_native:
             is_scanned = False
+            styles = _extract_span_styles(page)
             blocks = _group_native_words_into_cells(
                 words,
                 page_num=page_num,
                 page_width=page.rect.width,
                 page_height=page.rect.height,
+                styles=styles,
             )
         else:
             is_scanned = True
@@ -148,7 +293,6 @@ def parse_pdf(pdf_path: str, dpi: int = 200, force_ocr: bool = False) -> ParsedD
             ocr_res, _ = ocr(np.array(img))
             blocks = []
             if ocr_res:
-                # Sort top-to-bottom, left-to-right
                 def _sort_key(item):
                     box = item[0]
                     ys = [p[1] for p in box]
@@ -174,6 +318,8 @@ def parse_pdf(pdf_path: str, dpi: int = 200, force_ocr: bool = False) -> ParsedD
                         )
                     )
 
+        grid_cells = _extract_vector_grid_cells(page, blocks)
+
         pages.append(
             PageLayout(
                 page=page_num,
@@ -181,7 +327,10 @@ def parse_pdf(pdf_path: str, dpi: int = 200, force_ocr: bool = False) -> ParsedD
                 height_px=pix.height,
                 dpi=dpi,
                 is_scanned=is_scanned,
+                cmap_garbled_ratio=garbled_ratio,
+                fallback_reason=fallback_reason,
                 blocks=blocks,
+                grid_cells=grid_cells,
             )
         )
 
